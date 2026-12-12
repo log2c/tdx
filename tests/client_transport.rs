@@ -62,6 +62,7 @@ fn frame(kind: u16, data: &[u8]) -> Frame {
         control: 0x1c,
         r#type: kind,
         data: data.to_vec(),
+        declared_length: None,
         prefix: 0xee,
     }
 }
@@ -209,4 +210,31 @@ async fn close_fails_pending_request_and_is_idempotent() {
     assert!(matches!(request.await, Err(Error::Disconnected)));
     client.close().await.unwrap();
     server_task.abort();
+}
+
+/// Only the security list keeps the legacy "two bytes longer" declaration; the
+/// count request must match its payload or live servers stay silent.
+#[tokio::test]
+async fn directory_requests_use_the_layout_live_servers_accept() {
+    let count = tdx::protocol::frame_security_count(1, 20_261_212).unwrap();
+    let bytes = count.encode().unwrap();
+    // market, zero, the date word, then the flag byte.
+    assert_eq!(
+        &bytes[12..],
+        &[
+            1,
+            0,
+            20_261_212u32.to_le_bytes()[0],
+            20_261_212u32.to_le_bytes()[1],
+            20_261_212u32.to_le_bytes()[2],
+            20_261_212u32.to_le_bytes()[3],
+            1
+        ]
+    );
+    assert_eq!(usize::from(u16::from_le_bytes([bytes[6], bytes[7]])), 8);
+
+    let list = tdx::protocol::frame_security_list(0, 0, 1000).unwrap();
+    let bytes = list.encode().unwrap();
+    assert_eq!(usize::from(u16::from_le_bytes([bytes[6], bytes[7]])), 16);
+    assert_eq!(bytes.len(), 12 + list.data.len());
 }

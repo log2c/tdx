@@ -5,6 +5,7 @@
 //! and prefixes are replaced by the transport's identifier and dialect prefix.
 
 pub mod exhq;
+pub mod mac;
 pub mod standard;
 
 use std::{
@@ -120,11 +121,18 @@ impl Drop for DisconnectGuard {
     }
 }
 
-struct Transport {
+/// One live connection. Cloning shares the socket, its reader task and its
+/// pending-reply table, so clones may issue concurrent requests and see each
+/// other's replies; the connection closes when the last clone is dropped.
+pub struct Transport {
     state: Arc<State>,
-    writer: AsyncMutex<OwnedWriteHalf>,
-    reader: JoinHandle<()>,
+    writer: Arc<AsyncMutex<OwnedWriteHalf>>,
+    reader: Arc<JoinHandle<()>>,
     prefix: u8,
+    /// Number of live clones. `Arc::strong_count` cannot be used here because
+    /// the reader task also holds the state, so a detached handle would keep
+    /// the socket open after every client was dropped.
+    handles: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Transport {
@@ -170,9 +178,10 @@ impl Transport {
         });
         Self {
             state,
-            writer: AsyncMutex::new(write),
-            reader,
+            writer: Arc::new(AsyncMutex::new(write)),
+            reader: Arc::new(reader),
             prefix,
+            handles: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
         }
     }
 
@@ -233,13 +242,30 @@ impl Transport {
         .map_err(|_| Error::Timeout)?
     }
 
-    async fn write_untracked(&self, frame: &Frame) -> Result<()> {
+    /// Send a frame without awaiting its reply.
+    ///
+    /// The written identifier is always the transport's own freshly allocated
+    /// one. Forcing another value (for example the extended dialect's
+    /// `seq_id` 1) would leave the real reply unmatched: live extended
+    /// servers answer a setup frame with `msg_id` 0.
+    async fn write_untracked(&self, frame: &Frame) -> Result<u32> {
         let mut bytes = self.encode(frame)?;
         let id = self.state.allocate_id()?;
         bytes[1..5].copy_from_slice(&id.to_le_bytes());
         timeout(self.request_timeout(), self.write(&bytes))
             .await
-            .map_err(|_| Error::Timeout)?
+            .map_err(|_| Error::Timeout)??;
+        Ok(id)
+    }
+
+    /// Forget a reply that no request is waiting for.
+    ///
+    /// Untracked writes and setup handshakes still receive an answer on some
+    /// servers; dropping the registration keeps it from satisfying a later
+    /// request whose identifier happens to match.
+    fn drop_pending(&self, msg_id: u32) {
+        let mut pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.replies.remove(&msg_id);
     }
 
     fn request_timeout(&self) -> Duration {
@@ -266,8 +292,42 @@ impl Transport {
     }
 }
 
+impl ExtendedClient {
+    /// Reuse a standard-port transport for the extended dialect.
+    ///
+    /// Both dialects share the frame layout and differ only in request types and
+    /// the header prefix, which a caller may override. This is used when one
+    /// server address serves directory protocols of both families.
+    pub fn from_standard(inner: StandardClient) -> Self {
+        // The prefix follows the original transport, never the type name.
+        Self::from_transport(inner.into_inner())
+    }
+}
+
+impl Clone for Transport {
+    fn clone(&self) -> Self {
+        self.handles
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self {
+            state: Arc::clone(&self.state),
+            writer: Arc::clone(&self.writer),
+            reader: Arc::clone(&self.reader),
+            prefix: self.prefix,
+            handles: Arc::clone(&self.handles),
+        }
+    }
+}
+
 impl Drop for Transport {
     fn drop(&mut self) {
+        // A clone handed to another owner must not close the shared socket.
+        if self
+            .handles
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            != 1
+        {
+            return;
+        }
         self.state.disconnect();
         self.reader.abort();
     }
@@ -301,6 +361,7 @@ async fn read_wire_frame(read: &mut BufReader<OwnedReadHalf>) -> Result<Vec<u8>>
 macro_rules! client {
     ($name:ident, $prefix:expr, $description:literal) => {
         #[doc = $description]
+        #[derive(Clone)]
         pub struct $name {
             transport: Transport,
         }
@@ -316,9 +377,33 @@ macro_rules! client {
             /// Must be called inside a Tokio runtime. The default timeout is ten
             /// seconds. No setup request is sent automatically.
             pub fn from_stream(stream: TcpStream) -> Self {
-                Self {
-                    transport: Transport::from_stream(stream, $prefix),
-                }
+                Self::adopt_stream(stream)
+            }
+
+            /// Adopt an existing transport as-is.
+            ///
+            /// The transport's prefix is already the prefix its peer expects, so
+            /// it is not restamped here: a live extended server closes the socket
+            /// the moment a request starts with the standard `0x0c`. Use this to
+            /// view one connection through either dialect's client type; the
+            /// dialects differ in request types, not in the transport.
+            pub fn from_transport(transport: Transport) -> Self {
+                Self { transport }
+            }
+
+            /// Open one connection and stamp this dialect's prefix.
+            ///
+            /// Unlike [`Self::from_transport`] this always writes `$prefix`, so it
+            /// is the constructor to use for a fresh socket of this dialect.
+            pub fn adopt_stream(stream: TcpStream) -> Self {
+                let mut transport = Transport::from_stream(stream, $prefix);
+                transport.prefix = $prefix;
+                Self { transport }
+            }
+
+            /// Unwrap the transport.
+            pub fn into_inner(self) -> Transport {
+                self.transport
             }
 
             /// Set the timeout for future requests and untracked writes.
@@ -356,7 +441,25 @@ macro_rules! client {
             /// identifier and this client's prefix replace the supplied values;
             /// any response to this identifier is ignored.
             pub async fn write_untracked(&self, frame: &Frame) -> Result<()> {
+                let _ = self.transport.write_untracked(frame).await?;
+                Ok(())
+            }
+
+            /// Send a frame without awaiting a reply and return the identifier
+            /// written on the wire, so a later reply can be discarded.
+            ///
+            /// Unlike [`Self::write_untracked`] this reports the wire identifier
+            /// even when the dialect overrides it.
+            pub async fn send_untracked(&self, frame: &Frame) -> Result<u32> {
                 self.transport.write_untracked(frame).await
+            }
+
+            /// Forget the reply to `identifier` once it has arrived unrequested.
+            ///
+            /// Call this after a [`Self::send_untracked`] write whose reply the
+            /// caller does not want, so it can never satisfy a later request.
+            pub fn discard_reply(&self, identifier: u32) {
+                self.transport.drop_pending(identifier);
             }
 
             /// Fail pending requests, stop the reader, and shut down writes.

@@ -43,6 +43,19 @@ impl Client {
         self.inner.write_untracked(&protocol::frame_setup()).await
     }
 
+    /// Send the login handshake without awaiting its reply.
+    ///
+    /// Extended servers expect it once per connection before count/list/detail
+    /// requests, so a caller that owns the connection should send it first.
+    pub async fn login(&self) -> Result<()> {
+        let frame = protocol::frame_setup();
+        let request_id = self.inner.send_untracked(&frame).await?;
+        // The reply carries the request identifier; drop it so a reused value
+        // can never satisfy a later request.
+        self.inner.discard_reply(request_id);
+        Ok(())
+    }
+
     /// Fetch the ExHq market table.
     pub async fn markets(&self) -> Result<protocol::ExPage<protocol::ExMarket>> {
         let response = self.send(protocol::frame_markets()).await?;
@@ -53,6 +66,12 @@ impl Client {
     pub async fn count(&self) -> Result<protocol::ExCount> {
         let response = self.send(protocol::frame_count()).await?;
         protocol::decode_count(&response)
+    }
+
+    /// Fetch the extended category (goods-type) table.
+    pub async fn categories(&self) -> Result<protocol::ExPage<protocol::ExCategory>> {
+        let response = self.send(protocol::frame_category_list()).await?;
+        protocol::decode_category_list(&response)
     }
 
     /// Fetch one page of instruments.

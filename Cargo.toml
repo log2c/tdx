@@ -37,6 +37,10 @@ required-features = ["client"]
 name = "client_api"
 required-features = ["client"]
 
+[[test]]
+name = "client_mac"
+required-features = ["client"]
+
 [[example]]
 name = "async_client"
 required-features = ["client"]

@@ -32,6 +32,12 @@ pub struct Frame {
     pub r#type: u16,
     /// Request payload, excluding the request type.
     pub data: Vec<u8>,
+    /// Explicit packet length for the header, when it differs from the payload.
+    ///
+    /// `None` declares `data.len() + 2`. A few legacy directory requests either
+    /// advertise more bytes than they write or more payload than they send; the
+    /// servers only answer the exact lengths they were captured with.
+    pub declared_length: Option<u16>,
     /// Request prefix: normally `0x0c`, or `0x01` for extended market data.
     /// A zero value also selects `0x0c`, matching the Go codec.
     pub prefix: u8,
@@ -44,6 +50,7 @@ impl Default for Frame {
             control: 0,
             r#type: 0,
             data: Vec::new(),
+            declared_length: None,
             prefix: PREFIX,
         }
     }
@@ -93,12 +100,17 @@ impl Response {
 ///
 /// The lengths include the two-byte request type, but not the preceding header.
 pub fn encode(frame: &Frame) -> Result<Vec<u8>> {
-    let length = frame
-        .data
-        .len()
-        .checked_add(2)
-        .and_then(|length| u16::try_from(length).ok())
-        .ok_or_else(|| Error::InvalidData("request payload exceeds the u16 wire length".into()))?;
+    let length = match frame.declared_length {
+        Some(length) => length,
+        None => frame
+            .data
+            .len()
+            .checked_add(2)
+            .and_then(|length| u16::try_from(length).ok())
+            .ok_or_else(|| {
+                Error::InvalidData("request payload exceeds the u16 wire length".into())
+            })?,
+    };
 
     let mut bytes = Vec::with_capacity(FRAME_HEADER_LENGTH + frame.data.len());
     bytes.push(if frame.prefix == 0 {

@@ -23,12 +23,17 @@ use crate::{Error, Result};
 pub const EX_PREFIX: u8 = 0x01;
 /// Setup request/response type.
 pub const TYPE_EX_SETUP: u16 = 0x2454;
-/// Market table request/response type.
+/// Category table request/response type.
+///
+/// Ported from Go's documented `0x23f4`; live servers answer `0x23f2`
+/// instead, see [`TYPE_EX_CATEGORY_LIST`].
 pub const TYPE_EX_MARKETS: u16 = 0x23f4;
 /// Instrument count request/response type.
 pub const TYPE_EX_COUNT: u16 = 0x23f0;
 /// Instrument page request/response type.
 pub const TYPE_EX_INSTRUMENT: u16 = 0x23f5;
+/// Category (goods-type) table request/response type.
+pub const TYPE_EX_CATEGORY_LIST: u16 = 0x23f2;
 /// Single quote request/response type.
 pub const TYPE_EX_QUOTE: u16 = 0x23fa;
 /// Batch quotes request/response type.
@@ -494,6 +499,39 @@ pub fn decode_count(response: &Response) -> Result<ExCount> {
         count,
         unknown,
         trailing: r.rest().to_vec(),
+    })
+}
+
+/// One category (goods type) of the extended market.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExCategory {
+    /// Goods type; it doubles as the wire market of the category.
+    pub goods_type: u8,
+    /// GBK category name.
+    pub name: String,
+    /// Vendor code for the category.
+    pub code: u8,
+    /// GBK short name.
+    pub abbreviation: String,
+    /// Entire record, including padding.
+    pub raw: [u8; 64],
+}
+
+/// Category-table frame.
+pub fn frame_category_list() -> Frame {
+    ex_frame(TYPE_EX_CATEGORY_LIST, 1, Vec::new())
+}
+
+/// Decodes the category table: a `u16` count followed by 64-byte records.
+pub fn decode_category_list(response: &Response) -> Result<ExPage<ExCategory>> {
+    records::<_, 64>(body(response, TYPE_EX_CATEGORY_LIST)?, 2, |raw| {
+        Ok(ExCategory {
+            goods_type: raw[0],
+            name: gbk(&raw[1..33]),
+            code: raw[33],
+            abbreviation: gbk(&raw[34..64]),
+            raw,
+        })
     })
 }
 
